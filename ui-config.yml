@@ -34,6 +34,7 @@ tabs:
   - name: "Portal - rhel02"
     url: https://app2-${guid}.${domain}/
     external: true
+    initial_state: deferred
   - name: "Compliance Portal"
     url: https://compliance-${guid}.${domain}/
     external: true
