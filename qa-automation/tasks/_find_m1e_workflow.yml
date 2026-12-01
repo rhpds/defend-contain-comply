@@ -1,0 +1,77 @@
+---
+# EDA rule, event, and action records are not necessarily visible together.
+- name: "M1-E | count this audit polling attempt"
+  ansible.builtin.set_fact:
+    m1e_audit_attempt: "{{ (m1e_audit_attempt | int) + 1 }}"
+
+- name: "M1-E | read fresh rule matches from EDA"
+  ansible.builtin.uri:
+    url: "{{ eda_api }}/audit-rules/?fired_at__gte={{ m1e_started | urlencode }}&order_by=-fired_at&page_size=100"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  register: m1e_audit
+  no_log: true
+
+- name: "M1-E | read events for the fresh matches"
+  ansible.builtin.uri:
+    url: "{{ eda_api }}/audit-rules/{{ item.id }}/events/"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  loop: "{{ m1e_audit.json.results | selectattr('name', 'equalto', 'CVE alert from Splunk - trigger containment') | list }}"
+  register: m1e_events
+  no_log: true
+
+- name: "M1-E | initialize the matching audit action IDs"
+  ansible.builtin.set_fact:
+    m1e_action_ids: []
+
+- name: "M1-E | select actions for this search and this host"
+  ansible.builtin.set_fact:
+    m1e_action_ids: "{{ (m1e_action_ids + item.audit_actions) | unique }}"
+  vars:
+    m1e_event: "{{ item.payload | from_yaml if item.payload is string else item.payload }}"
+  loop: "{{ m1e_events.results | map(attribute='json.results') | flatten }}"
+  when:
+    - (m1e_event.payload.search_name | default('')) == m1e_search_name
+    - (m1e_event.payload.results.host | default('')) == 'rhel02'
+  no_log: true
+
+- name: "M1-E | read Controller launch actions for the fresh rule matches"
+  ansible.builtin.uri:
+    url: "{{ eda_api }}/audit-rules/{{ item.id }}/actions/"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  loop: "{{ m1e_audit.json.results | selectattr('name', 'equalto', 'CVE alert from Splunk - trigger containment') | list }}"
+  register: m1e_actions
+  when: m1e_action_ids | length > 0
+  no_log: true
+
+- name: "M1-E | collect successful workflow launches linked to the exact alert"
+  ansible.builtin.set_fact:
+    m1e_workflow_ids: >-
+      {{ m1e_actions.results | rejectattr('skipped', 'defined') | map(attribute='json.results') | flatten
+         | selectattr('id', 'in', m1e_action_ids)
+         | selectattr('name', 'equalto', 'run_workflow_template')
+         | selectattr('status', 'equalto', 'successful')
+         | map(attribute='url') | select('search', '/workflow/[0-9]+/')
+         | map('regex_search', '/workflow/[0-9]+/') | map('regex_replace', '[^0-9]', '')
+         | unique | list }}
+
+- name: "M1-E | wait briefly for the audit records"
+  ansible.builtin.pause:
+    seconds: 5
+  when:
+    - m1e_workflow_ids | length == 0
+    - (m1e_audit_attempt | int) < (m1e_audit_attempts | int)
+
+- name: "M1-E | retry if the exact audit link is not yet visible"
+  ansible.builtin.include_tasks: _find_m1e_workflow.yml
+  when:
+    - m1e_workflow_ids | length == 0
+    - (m1e_audit_attempt | int) < (m1e_audit_attempts | int)
