@@ -683,7 +683,7 @@
 
     - name: "M1-E | wait for the event to be searchable"
       ansible.builtin.uri:
-        url: "{{ splunk_mgmt_url }}/services/search/jobs/export"
+        url: "{{ splunk_mgmt_url }}/services/search/jobs"
         method: POST
         url_username: "{{ splunk_admin_user }}"
         url_password: "{{ splunk_admin_password }}"
@@ -691,12 +691,15 @@
         validate_certs: false
         body_format: form-urlencoded
         body:
-          search: 'search index=main sourcetype=linux_secure host=rhel02 "{{ m1e_marker }}"'
-          output_mode: "json"
+          search: 'search index=main sourcetype=linux_secure host=rhel02 "{{ m1e_marker }}" | stats count as qa_matches'
+          exec_mode: oneshot
+          output_mode: json
           earliest_time: "-5m"
         status_code: [200]
       register: m1e_indexed
-      until: "'\"host\":\"rhel02\"' in (m1e_indexed.content | default(''))"
+      until: >-
+        (m1e_indexed.json.results | default([]) | map(attribute='qa_matches')
+         | map('int') | sum) > 0
       retries: 12
       delay: 5
       no_log: true
@@ -712,7 +715,9 @@
         body_format: form-urlencoded
         body:
           name: "{{ m1e_search_name }}"
-          search: 'index=main sourcetype=linux_secure host=rhel02 "{{ m1e_marker }}" | stats count by host | where count > 0'
+          # After filtering, normalize the metadata/extracted multivalue host
+          # so the webhook sends a scalar Controller limit, not a list.
+          search: 'index=main sourcetype=linux_secure host=rhel02 "{{ m1e_marker }}" | eval host="rhel02" | stats count by host | where count > 0'
           actions: ansible_core
           action.ansible_core: "1"
           action.ansible_core.param.alert_type: webhook
