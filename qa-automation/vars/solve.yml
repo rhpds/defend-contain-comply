@@ -47,14 +47,12 @@ splunk_admin_user: "{{ lookup('ansible.builtin.env', 'SPLUNK_ADMIN_USER') | defa
 splunk_admin_password: "{{ lookup('ansible.builtin.env', 'SPLUNK_ADMIN_PASSWORD') | default(lookup('ansible.builtin.env', 'BASTION_PASSWORD'), true) }}"
 
 # --- M1-E: deterministic trigger of the Splunk -> EDA -> AAP chain ---
-# HEC ingests the shipped synthetic detection payload so the real "DCC CVE Alert"
-# saved search (cron */1 * * * *) finds it and fires the already-wired webhook,
-# rather than posting a hand-built envelope straight at the EDA receptor (that
-# envelope shape is undocumented/private to the add-on — see M1-E task notes).
+# HEC ingests the shipped synthetic detection payload. An isolated saved search
+# triggers the lab's Splunk webhook action instead of posting a simulated event
+# straight to EDA.
 splunk_hec_url: "https://127.0.0.1:8088"
 splunk_hec_token: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"     # confirmed live (SOLVE_SCOPE.md constant)
 m1e_payload_src_path: "lab/templates/splunk-alert-payload-rhel02.json"
-splunk_saved_search_name: "DCC CVE Alert"
 splunk_saved_search_owner: "admin"   # dispatch must use the owning user/app namespace,
                                        # not /servicesNS/-/-/... (that 400s on dispatch)
 
