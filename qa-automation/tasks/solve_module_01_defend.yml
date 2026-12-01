@@ -4,6 +4,43 @@
 # Idempotent/convergent: each step guards on end-state. Built one task at a time.
 
 # ─────────────────────────────────────────────────────────────────────────────
+# E2E-only setup: Controller does not propagate the workflow limit to child
+# templates that don't prompt for it. Do this before M1-A so it cannot contain
+# rhel02 before the application is deployed and M1-E exercises the alert path.
+- name: "M1 | look up containment child templates"
+  ansible.builtin.uri:
+    url: "{{ controller_api }}/job_templates/?name={{ item | urlencode }}"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  loop:
+    - "DEFEND - Contain Service"
+    - "DEFEND - Harden Posture"
+  register: m1_child_templates
+  no_log: true
+
+- name: "M1 | verify both child templates resolve uniquely"
+  ansible.builtin.assert:
+    that: m1_child_templates.results | map(attribute='json.count') | list == [1, 1]
+    fail_msg: "Could not uniquely resolve the containment and hardening job templates"
+
+- name: "M1 | allow containment child templates to inherit the workflow limit"
+  ansible.builtin.uri:
+    url: "{{ controller_api }}/job_templates/{{ item.id }}/"
+    method: PATCH
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+    body_format: json
+    body:
+      ask_limit_on_launch: true
+    status_code: [200]
+  loop: "{{ m1_child_templates.results | map(attribute='json.results') | flatten }}"
+  when: not item.ask_limit_on_launch
+  no_log: true
+
 # M1-A — Vulnerability Containment on rhel01.
 # Guard: skip if rhel01 eth0 is already in the internal-only firewall zone.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -565,8 +602,9 @@
 
 # ─────────────────────────────────────────────────────────────────────────────
 # M1-E — Prove rhel02 gets contained via the automated Splunk -> EDA -> AAP
-# chain (not a direct workflow launch). Guard: skip entirely if rhel02 is
-# already contained.
+# chain (not a direct workflow launch). Use an isolated saved search with the
+# shipped webhook action so unrelated scheduled alerts cannot satisfy the test.
+# On replay, explicitly skip automation proof if rhel02 is already contained.
 #
 # Deviation from SOLVE_SCOPE.md's original plan, confirmed live against
 # sandbox-5b8jr-zt-ansiblebu on 2026-09-30:
@@ -574,12 +612,9 @@
 #     -rhel02.json) do NOT match the rulebook's condition shape
 #     (event.payload.search_name / event.payload.results.host) and are NOT
 #     meant to be posted straight at the EDA event-stream receptor. They are
-#     detection records for Splunk HEC ingestion: once indexed (index=main,
-#     sourcetype=linux_secure), the real "DCC CVE Alert" saved search
-#     (stats count by host, cron */1 * * * *) finds them and fires the
-#     add-on's *real* webhook action — the same path a real Splunk detection
-#     would take, and the only path that produces the documented payload
-#     envelope (search_name/results.host).
+#     detection records for Splunk HEC ingestion. The temporary saved search
+#     finds this run's indexed record and uses the lab's Splunk add-on webhook
+#     action to produce the real search_name/results.host payload envelope.
 #   - Dispatching the saved search via the wildcarded /servicesNS/-/-/...
 #     namespace 400s ("Cannot edit/create a saved search for wildcarded
 #     users..."); it must be dispatched via the owning user+app namespace.
@@ -602,9 +637,21 @@
   ansible.builtin.set_fact:
     m1e_done: "{{ (m1e_zone.stdout | default('') | trim) == 'internal-only' }}"
 
+- name: "M1-E | record whether proof requires a fresh test lab"
+  ansible.builtin.debug:
+    msg: "SKIPPED automation proof: rhel02 is already contained; use a fresh sandbox to exercise the Splunk trigger."
+  when: m1e_done
+
 - name: "M1-E | trigger and verify the automated containment chain"
   when: not m1e_done
+  vars:
+    m1e_search_api: "{{ splunk_mgmt_url }}/servicesNS/{{ splunk_saved_search_owner }}/{{ splunk_addon_app }}/saved/searches"
+    m1e_search_name: "DCC CVE Alert QA {{ m1e_marker }}"
   block:
+    - name: "M1-E | record a unique trigger marker and run start time"
+      ansible.builtin.set_fact:
+        m1e_marker: "qa{{ now(utc=true, fmt='%Y%m%d%H%M%S%f') }}"
+        m1e_started: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%S.%fZ') }}"
     - name: "M1-E | fetch the shipped synthetic detection payload"
       ansible.builtin.uri:
         url: "{{ gitea_api }}/repos/{{ gitea_repo }}/raw/{{ m1e_payload_src_path }}"
@@ -625,7 +672,7 @@
           Authorization: "Splunk {{ splunk_hec_token }}"
         body_format: json
         body:
-          event: "{{ m1e_payload.content }}"
+          event: "{{ m1e_payload.content }} {{ m1e_marker }}"
           sourcetype: "linux_secure"
           index: "main"
           host: "rhel02"
@@ -644,7 +691,7 @@
         validate_certs: false
         body_format: form-urlencoded
         body:
-          search: 'search index=main sourcetype=linux_secure "CVE-2024-38476" host=rhel02'
+          search: 'search index=main sourcetype=linux_secure host=rhel02 "{{ m1e_marker }}"'
           output_mode: "json"
           earliest_time: "-5m"
         status_code: [200]
@@ -652,13 +699,38 @@
       until: "'\"host\":\"rhel02\"' in (m1e_indexed.content | default(''))"
       retries: 12
       delay: 5
-      failed_when: false
       no_log: true
 
-    - name: "M1-E | force-dispatch the saved search (skip the cron wait, trigger the real webhook action)"
+    - name: "M1-E | create a temporary saved search scoped to this run and rhel02"
+      ansible.builtin.uri:
+        url: "{{ m1e_search_api }}"
+        method: POST
+        url_username: "{{ splunk_admin_user }}"
+        url_password: "{{ splunk_admin_password }}"
+        force_basic_auth: true
+        validate_certs: false
+        body_format: form-urlencoded
+        body:
+          name: "{{ m1e_search_name }}"
+          search: 'index=main sourcetype=linux_secure host=rhel02 "{{ m1e_marker }}" | stats count by host | where count > 0'
+          actions: ansible_core
+          action.ansible_core: "1"
+          action.ansible_core.param.alert_type: webhook
+          action.ansible_core.param.environment: "{{ splunk_addon_environment }}"
+          alert.suppress: "0"
+          alert.track: "1"
+          is_scheduled: "0"
+          dispatch.earliest_time: "-5m"
+          dispatch.latest_time: now
+          output_mode: json
+        status_code: [201]
+      register: m1e_search_created
+      no_log: true
+
+    - name: "M1-E | force-dispatch the scoped search through the real webhook action"
       ansible.builtin.uri:
         url: >-
-          {{ splunk_mgmt_url }}/servicesNS/{{ splunk_saved_search_owner }}/{{ splunk_addon_app }}/saved/searches/{{ splunk_saved_search_name | urlencode }}/dispatch
+          {{ m1e_search_api }}/{{ m1e_search_name | urlencode }}/dispatch
         method: POST
         url_username: "{{ splunk_admin_user }}"
         url_password: "{{ splunk_admin_password }}"
@@ -670,50 +742,21 @@
         status_code: [201]
       no_log: true
 
-    - name: "M1-E | poll rhel02 for automated containment (fallback: direct launch on timeout)"
-      block:
-        - name: "M1-E | poll rhel02 eth0 zone until contained"
-          ansible.builtin.command: "firewall-cmd --get-zone-of-interface=eth0"
-          delegate_to: rhel02
-          become: true
-          register: m1e_zone_poll
-          changed_when: false
-          until: "(m1e_zone_poll.stdout | default('') | trim) == 'internal-only'"
-          retries: 18
-          delay: 5
-      rescue:
-        - name: "M1-E | FALLBACK — automated chain did not complete in time, launching containment directly"
-          ansible.builtin.debug:
-            msg: >-
-              DEVIATION: the Splunk->EDA->AAP chain did not contain rhel02 within the
-              bounded wait. Falling back to a direct 'Vulnerability Containment' launch
-              so the destructive solve still reaches the completed end-state. This does
-              NOT count as the automated chain passing.
+    - name: "M1-E | prove the run-specific alert launched a scoped workflow"
+      ansible.builtin.include_tasks: _verify_m1e_containment.yml
 
-        - name: "M1-E | fallback direct launch of Vulnerability Containment on rhel02"
-          ansible.builtin.include_tasks: _launch_workflow.yml
-          vars:
-            lw_wf: "Vulnerability Containment"
-            lw_limit: "rhel02"
-            lw_auto_approve: false
-
-    - name: "M1-E | confirm the causal audit trail (best-effort, informational)"
+  always:
+    - name: "M1-E | remove this run's temporary saved search"
       ansible.builtin.uri:
-        url: "{{ eda_api }}/audit-rules/?order_by=-fired_at"
-        method: GET
-        url_username: "{{ aap_admin_user }}"
-        url_password: "{{ aap_admin_password }}"
+        url: "{{ m1e_search_api }}/{{ m1e_search_name | urlencode }}"
+        method: DELETE
+        url_username: "{{ splunk_admin_user }}"
+        url_password: "{{ splunk_admin_password }}"
         force_basic_auth: true
         validate_certs: false
-      register: m1e_audit
-      failed_when: false
+        status_code: [200, 204, 404]
+      when: (m1e_search_created.status | default(0)) == 201
       no_log: true
-
-    - name: "M1-E | show the most recent matched rule (if any)"
-      ansible.builtin.debug:
-        msg: >-
-          {{ m1e_audit.json.results[0] if (m1e_audit.json is defined and (m1e_audit.json.count | default(0) | int) > 0)
-             else 'No EDA audit-rule record found (fallback path may have been used).' }}
 
 - name: "M1-E | final assert — rhel02 is contained"
   ansible.builtin.command: "firewall-cmd --get-zone-of-interface=eth0"

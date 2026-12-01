@@ -1,0 +1,170 @@
+---
+# Read-only proof for the run-specific M1-E Splunk alert. A workflow status
+# alone is insufficient: the Controller can run child jobs without a limit.
+- name: "M1-E | wait for a fresh rhel02 workflow to finish"
+  ansible.builtin.uri:
+    url: >-
+      {{ controller_api }}/workflow_jobs/?name={{ 'Vulnerability Containment' | urlencode }}&created__gte={{ m1e_started | urlencode }}&order_by=-id&page_size=100
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  register: m1e_candidates
+  until: >-
+    (m1e_candidates.json.results | default([]) | selectattr('limit', 'equalto', 'rhel02')
+     | selectattr('status', 'in', ['successful', 'failed', 'error', 'canceled']) | list | length) > 0
+  retries: 24
+  delay: 5
+  no_log: true
+
+- name: "M1-E | read fresh rule matches from EDA"
+  ansible.builtin.uri:
+    url: "{{ eda_api }}/audit-rules/?fired_at__gte={{ m1e_started | urlencode }}&order_by=-fired_at&page_size=100"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  register: m1e_audit
+  no_log: true
+
+- name: "M1-E | read events for the fresh matches"
+  ansible.builtin.uri:
+    url: "{{ eda_api }}/audit-rules/{{ item.id }}/events/"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  loop: "{{ m1e_audit.json.results | selectattr('name', 'equalto', 'CVE alert from Splunk - trigger containment') | list }}"
+  register: m1e_events
+  no_log: true
+
+- name: "M1-E | initialize the matching audit action IDs"
+  ansible.builtin.set_fact:
+    m1e_action_ids: []
+
+- name: "M1-E | select actions for this search and this host"
+  ansible.builtin.set_fact:
+    m1e_action_ids: "{{ (m1e_action_ids + item.audit_actions) | unique }}"
+  vars:
+    m1e_event: "{{ item.payload | from_yaml if item.payload is string else item.payload }}"
+  loop: "{{ m1e_events.results | map(attribute='json.results') | flatten }}"
+  when:
+    - (m1e_event.payload.search_name | default('')) == m1e_search_name
+    - (m1e_event.payload.results.host | default('')) == 'rhel02'
+  no_log: true
+
+- name: "M1-E | read Controller launch actions for the fresh rule matches"
+  ansible.builtin.uri:
+    url: "{{ eda_api }}/audit-rules/{{ item.id }}/actions/"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  loop: "{{ m1e_audit.json.results | selectattr('name', 'equalto', 'CVE alert from Splunk - trigger containment') | list }}"
+  register: m1e_actions
+  when: m1e_action_ids | length > 0
+  no_log: true
+
+- name: "M1-E | collect successful workflow launches linked to the exact alert"
+  ansible.builtin.set_fact:
+    m1e_workflow_ids: >-
+      {{ m1e_actions.results | rejectattr('skipped', 'defined') | map(attribute='json.results') | flatten
+         | selectattr('id', 'in', m1e_action_ids)
+         | selectattr('name', 'equalto', 'run_workflow_template')
+         | selectattr('status', 'equalto', 'successful')
+         | map(attribute='url') | select('search', '/workflow/[0-9]+/')
+         | map('regex_search', '/workflow/[0-9]+/') | map('regex_replace', '[^0-9]', '')
+         | unique | list }}
+
+- name: "M1-E | require exactly one workflow linked to this run's rhel02 alert"
+  ansible.builtin.assert:
+    that: m1e_workflow_ids | length == 1
+    fail_msg: "Expected one EDA-linked workflow for {{ m1e_search_name }} on rhel02; found {{ m1e_workflow_ids | length }}."
+
+- name: "M1-E | wait for the exact EDA-linked workflow to finish"
+  ansible.builtin.uri:
+    url: "{{ controller_api }}/workflow_jobs/{{ m1e_workflow_ids[0] }}/"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  register: m1e_workflow
+  until: (m1e_workflow.json.status | default('')) in ['successful', 'failed', 'error', 'canceled']
+  retries: 24
+  delay: 5
+  no_log: true
+
+- name: "M1-E | verify the EDA-linked workflow succeeded with the rhel02 limit"
+  ansible.builtin.assert:
+    that:
+      - m1e_workflow.json.name == 'Vulnerability Containment'
+      - m1e_workflow.json.status == 'successful'
+      - m1e_workflow.json.limit == 'rhel02'
+    fail_msg: >-
+      EDA-linked workflow {{ m1e_workflow_ids[0] }} ended {{ m1e_workflow.json.status }}
+      with limit {{ m1e_workflow.json.limit | to_json }} (expected successful with limit rhel02).
+
+- name: "M1-E | read child jobs for the EDA-linked workflow"
+  ansible.builtin.uri:
+    url: "{{ controller_api }}/workflow_jobs/{{ m1e_workflow_ids[0] }}/workflow_nodes/"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  register: m1e_nodes
+  no_log: true
+
+- name: "M1-E | identify the containment and hardening jobs"
+  ansible.builtin.set_fact:
+    m1e_child_jobs: >-
+      {{ m1e_nodes.json.results | selectattr('identifier', 'in', ['contain', 'harden'])
+         | selectattr('summary_fields.job.id', 'defined') | map(attribute='summary_fields.job.id') | list }}
+
+- name: "M1-E | require both containment and hardening jobs"
+  ansible.builtin.assert:
+    that: m1e_child_jobs | length == 2
+    fail_msg: "Workflow {{ m1e_workflow_ids[0] }} did not run both expected child jobs."
+
+- name: "M1-E | read child job status and effective limit"
+  ansible.builtin.uri:
+    url: "{{ controller_api }}/jobs/{{ item }}/"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  loop: "{{ m1e_child_jobs }}"
+  register: m1e_children
+  no_log: true
+
+- name: "M1-E | verify both child jobs succeeded with the rhel02 limit"
+  ansible.builtin.assert:
+    that:
+      - m1e_child.status == 'successful'
+      - m1e_child.limit == 'rhel02'
+    fail_msg: "Job {{ m1e_child.id }} ({{ m1e_child.name }}) ended {{ m1e_child.status }} with limit {{ m1e_child.limit | to_json }}."
+  vars:
+    m1e_child: "{{ m1e_children.results[item].json }}"
+  loop: "{{ range(m1e_child_jobs | length) | list }}"
+  loop_control:
+    label: "{{ m1e_child_jobs[item] }}"
+
+- name: "M1-E | read the containment and hardening play recaps"
+  ansible.builtin.uri:
+    url: "{{ controller_api }}/jobs/{{ item }}/job_events/?event=playbook_on_stats"
+    url_username: "{{ aap_admin_user }}"
+    url_password: "{{ aap_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+  loop: "{{ m1e_child_jobs }}"
+  register: m1e_recaps
+  no_log: true
+
+- name: "M1-E | verify both child jobs actually ran on rhel02 only"
+  ansible.builtin.assert:
+    that: >-
+      (m1e_recaps.results[item].json.results | map(attribute='event_data.ok')
+       | map('dict2items') | flatten | map(attribute='key') | unique | list) == ['rhel02']
+    fail_msg: "Job {{ m1e_child_jobs[item] }} did not report a play recap scoped to rhel02 only."
+  loop: "{{ range(m1e_child_jobs | length) | list }}"
+  loop_control:
+    label: "{{ m1e_child_jobs[item] }}"
