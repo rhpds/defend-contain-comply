@@ -1,85 +1,22 @@
 ---
 # Read-only proof for the run-specific M1-E Splunk alert. A workflow status
 # alone is insufficient: the Controller can run child jobs without a limit.
-- name: "M1-E | wait for a fresh rhel02 workflow to finish"
-  ansible.builtin.uri:
-    url: >-
-      {{ controller_api }}/workflow_jobs/?name={{ 'Vulnerability Containment' | urlencode }}&created__gte={{ m1e_started | urlencode }}&order_by=-id&page_size=100
-    url_username: "{{ aap_admin_user }}"
-    url_password: "{{ aap_admin_password }}"
-    force_basic_auth: true
-    validate_certs: false
-  register: m1e_candidates
-  until: >-
-    (m1e_candidates.json.results | default([]) | selectattr('limit', 'equalto', 'rhel02')
-     | selectattr('status', 'in', ['successful', 'failed', 'error', 'canceled']) | list | length) > 0
-  retries: 24
-  delay: 5
-  no_log: true
-
-- name: "M1-E | read fresh rule matches from EDA"
-  ansible.builtin.uri:
-    url: "{{ eda_api }}/audit-rules/?fired_at__gte={{ m1e_started | urlencode }}&order_by=-fired_at&page_size=100"
-    url_username: "{{ aap_admin_user }}"
-    url_password: "{{ aap_admin_password }}"
-    force_basic_auth: true
-    validate_certs: false
-  register: m1e_audit
-  no_log: true
-
-- name: "M1-E | read events for the fresh matches"
-  ansible.builtin.uri:
-    url: "{{ eda_api }}/audit-rules/{{ item.id }}/events/"
-    url_username: "{{ aap_admin_user }}"
-    url_password: "{{ aap_admin_password }}"
-    force_basic_auth: true
-    validate_certs: false
-  loop: "{{ m1e_audit.json.results | selectattr('name', 'equalto', 'CVE alert from Splunk - trigger containment') | list }}"
-  register: m1e_events
-  no_log: true
-
-- name: "M1-E | initialize the matching audit action IDs"
+- name: "M1-E | initialize the EDA correlation result"
   ansible.builtin.set_fact:
-    m1e_action_ids: []
+    m1e_workflow_ids: []
+    m1e_audit_attempt: 0
 
-- name: "M1-E | select actions for this search and this host"
-  ansible.builtin.set_fact:
-    m1e_action_ids: "{{ (m1e_action_ids + item.audit_actions) | unique }}"
+- name: "M1-E | wait for the exact alert's Controller launch to appear in EDA"
+  ansible.builtin.include_tasks: _find_m1e_workflow.yml
   vars:
-    m1e_event: "{{ item.payload | from_yaml if item.payload is string else item.payload }}"
-  loop: "{{ m1e_events.results | map(attribute='json.results') | flatten }}"
-  when:
-    - (m1e_event.payload.search_name | default('')) == m1e_search_name
-    - (m1e_event.payload.results.host | default('')) == 'rhel02'
-  no_log: true
-
-- name: "M1-E | read Controller launch actions for the fresh rule matches"
-  ansible.builtin.uri:
-    url: "{{ eda_api }}/audit-rules/{{ item.id }}/actions/"
-    url_username: "{{ aap_admin_user }}"
-    url_password: "{{ aap_admin_password }}"
-    force_basic_auth: true
-    validate_certs: false
-  loop: "{{ m1e_audit.json.results | selectattr('name', 'equalto', 'CVE alert from Splunk - trigger containment') | list }}"
-  register: m1e_actions
-  when: m1e_action_ids | length > 0
-  no_log: true
-
-- name: "M1-E | collect successful workflow launches linked to the exact alert"
-  ansible.builtin.set_fact:
-    m1e_workflow_ids: >-
-      {{ m1e_actions.results | rejectattr('skipped', 'defined') | map(attribute='json.results') | flatten
-         | selectattr('id', 'in', m1e_action_ids)
-         | selectattr('name', 'equalto', 'run_workflow_template')
-         | selectattr('status', 'equalto', 'successful')
-         | map(attribute='url') | select('search', '/workflow/[0-9]+/')
-         | map('regex_search', '/workflow/[0-9]+/') | map('regex_replace', '[^0-9]', '')
-         | unique | list }}
+    m1e_audit_attempts: 12
 
 - name: "M1-E | require exactly one workflow linked to this run's rhel02 alert"
   ansible.builtin.assert:
     that: m1e_workflow_ids | length == 1
-    fail_msg: "Expected one EDA-linked workflow for {{ m1e_search_name }} on rhel02; found {{ m1e_workflow_ids | length }}."
+    fail_msg: >-
+      Expected one EDA-linked workflow for {{ m1e_search_name }} on rhel02; found {{ m1e_workflow_ids | length }}.
+      Matching event action IDs: {{ m1e_action_ids | default([]) | length }}.
 
 - name: "M1-E | wait for the exact EDA-linked workflow to finish"
   ansible.builtin.uri:
