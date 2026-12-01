@@ -28,6 +28,11 @@
         ansible_ssh_user: "{{ lookup('ansible.builtin.env', 'BASTION_USER') }}"
         ansible_ssh_pass: "{{ lookup('ansible.builtin.env', 'BASTION_PASSWORD') }}"
         ansible_become_password: "{{ lookup('ansible.builtin.env', 'BASTION_PASSWORD') }}"
+        # The runner's %%C is literal and lets delegated tasks reuse central's
+        # socket. OpenSSH %C expands to a hash of the connection parameters.
+        ansible_ssh_args: &qa_ssh_args >-
+          -o StrictHostKeyChecking=accept-new -o ControlMaster=auto
+          -o ControlPersist=60s -o ControlPath=/tmp/lb1063-qa-%C
 
     # rhel01/rhel02 are added so solve tasks can delegate_to them directly
     # (M1-A/M1-E firewall checks, M2-A backup markers, M2-E/M3-A version and
@@ -40,6 +45,7 @@
         ansible_ssh_user: rhel
         ansible_ssh_pass: "{{ lookup('ansible.builtin.env', 'BASTION_PASSWORD') }}"
         ansible_become_password: "{{ lookup('ansible.builtin.env', 'BASTION_PASSWORD') }}"
+        ansible_ssh_args: *qa_ssh_args
       loop:
         - rhel01
         - rhel02
@@ -64,6 +70,14 @@
   tasks:
     - name: "Preflight | pre-solve environment gate"
       ansible.builtin.include_tasks: tasks/preflight.yml
+
+    - name: "Preflight | confirm delegated checks reach the intended hosts"
+      ansible.builtin.command: hostname -s
+      delegate_to: "{{ item }}"
+      loop: [rhel01, rhel02]
+      register: qa_delegate_host
+      changed_when: false
+      failed_when: (qa_delegate_host.stdout | trim) != item
 
     - name: "Initialise the per-module summary"
       ansible.builtin.set_fact:
