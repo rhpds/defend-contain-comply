@@ -1,0 +1,83 @@
+---
+# E2E replay of the documented learner flow: if the active OPA window would
+# reject this run, use the lab's survey job to open a temporary window. The
+# policy and approval still execute normally; restore the original hours.
+- name: "M2-E | read the local maintenance hour on each patch target"
+  ansible.builtin.command: date +%H
+  delegate_to: "{{ item }}"
+  loop: [rhel01, rhel02]
+  register: m2e_local_hours
+  changed_when: false
+
+- name: "M2-E | query the OPA maintenance gate for each target hour"
+  ansible.builtin.uri:
+    url: "{{ opa_url }}/v1/data/dcc/patch_policy/maintenance_window_ok"
+    method: POST
+    body_format: json
+    body:
+      input:
+        current_hour: "{{ item }}"
+  loop: "{{ m2e_local_hours.results | map(attribute='stdout') | map('int') | unique | list }}"
+  register: m2e_window_decisions
+
+- name: "M2-E | record whether the current window needs changing"
+  ansible.builtin.set_fact:
+    m2e_change_window: "{{ false in (m2e_window_decisions.results | map(attribute='json.result') | list) }}"
+
+- name: "M2-E | read the original window before opening a temporary one"
+  when: m2e_change_window
+  block:
+    - name: "M2-E | read the active patch policy"
+      ansible.builtin.uri:
+        url: "{{ opa_url }}/v1/policies/policies/dcc-patch-policy.rego"
+      register: m2e_original_policy
+
+    - name: "M2-E | derive original and temporary maintenance bounds"
+      ansible.builtin.set_fact:
+        m2e_restore_start: "{{ m2e_original_policy.json.result.raw | regex_findall('hour >= ([0-9]+)') }}"
+        m2e_restore_end: "{{ m2e_original_policy.json.result.raw | regex_findall('hour < ([0-9]+)') }}"
+        m2e_test_start: "{{ m2e_local_hours.results | map(attribute='stdout') | map('int') | min }}"
+        m2e_test_end: "{{ [23, (m2e_local_hours.results | map(attribute='stdout') | map('int') | max) + 2] | min }}"
+
+    - name: "M2-E | require reversible maintenance window bounds"
+      ansible.builtin.assert:
+        that:
+          - m2e_restore_start | length == 1
+          - m2e_restore_end | length == 1
+          - (m2e_restore_start[0] | int) < (m2e_restore_end[0] | int)
+          - (m2e_restore_end[0] | int) <= 23
+          - (m2e_test_end | int) > (m2e_local_hours.results | map(attribute='stdout') | map('int') | max)
+        fail_msg: >-
+          Cannot safely change and restore the lab maintenance window with its survey.
+          The survey uses an exclusive end no later than 23:00; try again after midnight
+          if a target is currently in hour 23.
+
+- name: "M2-E | run and verify the normal policy-gated workflow"
+  block:
+    - name: "M2-E | open a temporary maintenance window via the lab job"
+      ansible.builtin.include_tasks: _launch_job.yml
+      vars:
+        lj_template: "CONTAIN - Update Maintenance Window"
+        lj_extra_vars:
+          window_start_hour: "{{ m2e_test_start | int }}"
+          window_end_hour: "{{ m2e_test_end | int }}"
+      when: m2e_change_window
+
+    - name: "M2-E | run Policy-Gated Patching as security_engineer (auto-approve)"
+      ansible.builtin.include_tasks: _launch_workflow.yml
+      vars:
+        lw_wf: "Policy-Gated Patching"
+        lw_user: "{{ sec_engineer_user }}"
+        lw_password: "{{ sec_engineer_password }}"
+        lw_auto_approve: true
+        lw_timeout: 900
+
+  always:
+    - name: "M2-E | restore the original maintenance window via the lab job"
+      ansible.builtin.include_tasks: _launch_job.yml
+      vars:
+        lj_template: "CONTAIN - Update Maintenance Window"
+        lj_extra_vars:
+          window_start_hour: "{{ m2e_restore_start[0] | int }}"
+          window_end_hour: "{{ m2e_restore_end[0] | int }}"
+      when: m2e_change_window

@@ -75,7 +75,7 @@
 # entry has type "workflow_approval" with a distinct id from the workflow job
 # itself — approve via /workflow_approvals/{that id}/approve/, not the
 # workflow job id. Bounded wait since Pre-Patch Check must run first.
-- name: "launch_workflow | wait for a pending approval node"
+- name: "launch_workflow | wait for a pending approval or a failed upstream node"
   ansible.builtin.uri:
     url: "{{ controller_api }}/workflow_jobs/{{ lw_job_id }}/workflow_nodes/"
     method: GET
@@ -85,25 +85,41 @@
     validate_certs: false
   register: lw_nodes
   until: >-
-    lw_nodes.json.results
-    | selectattr('summary_fields.job.type', 'defined')
-    | selectattr('summary_fields.job.type', 'equalto', 'workflow_approval')
-    | selectattr('summary_fields.job.status', 'equalto', 'pending')
-    | list | length > 0
+    ((lw_nodes.json.results | default([])
+      | selectattr('summary_fields.job.type', 'defined')
+      | selectattr('summary_fields.job.type', 'equalto', 'workflow_approval')
+      | selectattr('summary_fields.job.status', 'equalto', 'pending') | list | length) > 0)
+    or ((lw_nodes.json.results | default([])
+      | selectattr('summary_fields.job.status', 'defined')
+      | selectattr('summary_fields.job.status', 'in', ['failed', 'error', 'canceled']) | list | length) > 0)
   retries: "{{ ((lw_timeout | default(1200) | int) / 5) | int }}"
   delay: 5
   when: lw_auto_approve | default(false) | bool
   no_log: true
 
-- name: "launch_workflow | record the pending approval id"
-  ansible.builtin.set_fact:
-    lw_approval_id: >-
-      {{ (lw_nodes.json.results
-          | selectattr('summary_fields.job.type', 'defined')
-          | selectattr('summary_fields.job.type', 'equalto', 'workflow_approval')
-          | selectattr('summary_fields.job.status', 'equalto', 'pending')
-          | map(attribute='summary_fields.job.id') | list)[0] }}
+- name: "launch_workflow | check approval is reachable before proceeding"
+  vars:
+    lw_pending_ids: >-
+      {{ lw_nodes.json.results | selectattr('summary_fields.job.type', 'defined')
+         | selectattr('summary_fields.job.type', 'equalto', 'workflow_approval')
+         | selectattr('summary_fields.job.status', 'equalto', 'pending')
+         | map(attribute='summary_fields.job.id') | list }}
+    lw_failed_ids: >-
+      {{ lw_nodes.json.results | selectattr('summary_fields.job.status', 'defined')
+         | selectattr('summary_fields.job.status', 'in', ['failed', 'error', 'canceled'])
+         | map(attribute='summary_fields.job.id') | list }}
   when: lw_auto_approve | default(false) | bool
+  block:
+    - name: "launch_workflow | require a pending approval without failed jobs"
+      ansible.builtin.assert:
+        that:
+          - lw_pending_ids | length > 0
+          - lw_failed_ids | length == 0
+        fail_msg: "Workflow {{ lw_job_id }} failed before approval. Failed child job IDs: {{ lw_failed_ids }}."
+
+    - name: "launch_workflow | record the pending approval id"
+      ansible.builtin.set_fact:
+        lw_approval_id: "{{ lw_pending_ids[0] }}"
 
 - name: "launch_workflow | approve the pending node"
   ansible.builtin.uri:
