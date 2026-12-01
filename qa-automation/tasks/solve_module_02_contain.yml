@@ -283,14 +283,8 @@
   ansible.builtin.set_fact:
     m2e_done: "{{ vulnerable_httpd_version not in m2e_rpm.stdout }}"
 
-- name: "M2-E | run Policy-Gated Patching as security_engineer (auto-approve)"
-  ansible.builtin.include_tasks: _launch_workflow.yml
-  vars:
-    lw_wf: "Policy-Gated Patching"
-    lw_user: "{{ sec_engineer_user }}"
-    lw_password: "{{ sec_engineer_password }}"
-    lw_auto_approve: true
-    lw_timeout: 900
+- name: "M2-E | solve policy-gated patching with the lab's maintenance window"
+  ansible.builtin.include_tasks: _solve_m2e_patch.yml
   when: not m2e_done
 
 - name: "M2-E | re-check rhel01 httpd version"
